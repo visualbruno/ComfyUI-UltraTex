@@ -14,7 +14,7 @@ memory management, fp8/GGUF weights and offloading all apply.
 |---|---|
 | **UltraTex Load LoRA** | Applies an UltraTex LoRA. The stock *Load LoRA* node can't read these checkpoints (PEFT `lora_A.default` keys for FLUX.2, UNO `processor.*_lora` keys for FLUX.1). |
 | **UltraTex Foreground VAE Decoder** | Replaces the VAE decoder with UltraTex's Foreground-Aware decoder (`decoder.pt`). |
-| **UltraTex Prep (mesh + reference)** | Normalises the mesh, UV-unwraps it (`comfy_gpu`: ComfyUI's GPU unwrapper from the *Unwrap Mesh UVs* node, ~6 s for 500k faces; `xatlas`: CPU, ~4.6 min for 500k faces; or `keep_existing` UVs), renders the 6 canonical G-buffer TexVerse views (world normals + masks) and aligns the reference image to the front view. |
+| **UltraTex Prep (mesh + reference)** | Normalises the mesh, UV-unwraps it (`comfy_gpu`: ComfyUI's GPU unwrapper from the *Unwrap Mesh UVs* node, ~6 s for 500k faces, with the charts it collapses re-flattened by xatlas and repacked by ComfyUI's packer; `xatlas`: CPU, ~4.6 min for 500k faces; or `keep_existing` UVs), renders the 6 canonical G-buffer TexVerse views (world normals + masks) and aligns the reference image to the front view. |
 | **UltraTex Sampler** | UltraTex sampling: background-token dropping, normal-map + reference conditioning, UNO schedule. Outputs the 6 views (in view order front, left, back, right, top, bottom), their masks and the 2×3 atlas. |
 | **UltraTex Bake Texture** | Back-projects the views into a UV texture (two-band fusion, exposure matching, mesh hole fill: see [Bake](#bake)), saves `output/<prefix>_XXXXX_.glb` (+ albedo / ORM png) and returns a TRIMESH, the texture, an 8-view preview, the GLB path and `model_3d` (connect it straight to *Preview 3D*). |
 
@@ -46,13 +46,24 @@ inputs, cosine 0.9995):
 
 ## Bake
 
+A patch that stays blurry whatever the views is usually a UV problem, not a bake one: ComfyUI's GPU
+unwrapper occasionally squeezes a long chart into a sliver (seen on a thatched roof ring: 1/27 of the
+normal texel density). *UltraTex Prep* now detects charts below 0.3x the median density and re-flattens
+them with xatlas and repacks the atlas with ComfyUI's own packer (the log says `collapsed UV chart(s) ...
+re-flattened`); re-run Prep on meshes prepared before. Cause, in ComfyUI's unwrapper (same result with
+the *Unwrap Mesh UVs* node's defaults): the pec segmenter can make one chart of a long curved strip (half a
+roof ring), its flat projection has flipped faces, and the LSCM fallback collapses it to a near-line that
+passes the only check (aspect <= 100:1). `uv_mode = xatlas` avoids it entirely (fast on low-poly meshes).
+
 `fusion = two_band` (default) splits every view into a low band (Gaussian blur) and a detail band:
 
 * **Low band** (colour, shading) is blended across views with view-angle weights, so seams stay smooth.
 * **Detail band** comes almost only from the view that sees a texel most head-on (`detail_sharpness`,
   default 32; higher = sharper, but view switches can show), so fine detail is not averaged away. This is
   what keeps the extra detail when you **upscale the sampler's views before the bake** (any size works;
-  edge feather, blur and depth tolerance scale with the view resolution). Views are sampled bicubically.
+  edge feather, blur and depth tolerance scale with the view resolution). Views are sampled bicubically,
+  through a mip filter matched to each texel's footprint in the view: when the views are finer than the
+  texture (upscaled views, small texture), fine patterns (thatch, fabric) no longer alias into moire.
 * `views_2_weight` (default 0.6): second-pass views compete with their view-angle quality scaled by this
   factor, so they paint only what the first pass sees poorly. A second pass (especially at high denoise)
   never matches the first pass exactly, and mixing the two softened the first pass' detail. On the dwarf

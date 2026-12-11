@@ -77,6 +77,90 @@ def unwrap_comfy(vertices: np.ndarray, faces: np.ndarray, resolution: int, paddi
     return np.asarray(vmapping), np.asarray(new_faces), uvs
 
 
+def _chart_density(vertices: np.ndarray, faces: np.ndarray, uvs: np.ndarray):
+    """Per face: its UV chart; per chart: texel density (UV / 3D area) relative to the area-weighted median
+    and share of the surface. Charts = connected components of UV vertices."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    tri, tuv = vertices[faces], uvs[faces].astype(np.float64)
+    a3 = 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+    e1, e2 = tuv[:, 1] - tuv[:, 0], tuv[:, 2] - tuv[:, 0]
+    auv = 0.5 * np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0])
+    n = len(uvs)
+    e = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]]])
+    _, comp = connected_components(coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(n, n)), directed=False)
+    chart = comp[faces[:, 0]]
+    nc = chart.max() + 1
+    area3, area_uv = np.bincount(chart, a3, nc), np.bincount(chart, auv, nc)
+    density = area_uv / np.maximum(area3, 1e-30)
+    order = np.argsort(density)
+    median = density[order][np.searchsorted(np.cumsum(area3[order]) / max(area3.sum(), 1e-30), 0.5)]
+    return chart, density / max(median, 1e-30), area3 / max(area3.sum(), 1e-30)
+
+
+def repair_uv_density(vertices, vmapping, faces_uv, uvs, resolution: int, padding: int = 4, threshold: float = 0.3):
+    """Work around collapsed charts of ComfyUI's GPU unwrapper.
+
+    Its pec segmenter can group a long, curved strip into one chart (seen: half a thatched-roof ring, 180 deg
+    around the roof); the flat projection of such a chart has flipped faces, and its LSCM fallback then collapses
+    it into a near-line (30x too little UV area) that passes the unwrapper's only check (aspect <= 100:1). The
+    packer has to shrink that long sliver to fit the atlas: 1/27 of the normal texel density, a blurry patch
+    whatever the views. Charts below `threshold` x the median density are re-flattened with xatlas, then every
+    chart is repacked with ComfyUI's own packer (same tight layout). No-op when every chart is fine."""
+    import xatlas
+    from comfy_extras.mesh3d.uv_unwrap import pack as uv_pack
+
+    vmapping, faces_uv = np.asarray(vmapping, np.int64), np.asarray(faces_uv, np.int64)
+    chart, rel, share = _chart_density(vertices[vmapping], faces_uv, uvs)
+    bad_charts = np.flatnonzero((rel < threshold) & (share > 0))
+    if len(bad_charts) == 0:
+        return vmapping, faces_uv, uvs
+    t = time.time()
+    bad = np.isin(chart, bad_charts)
+    # re-flatten the bad faces as their own sub-mesh (xatlas charts + parameterisation; its packing is discarded)
+    sub_v, sub_f = np.unique(vmapping[faces_uv[bad]], return_inverse=True)
+    atlas = xatlas.Atlas()
+    atlas.add_mesh(vertices[sub_v].astype(np.float32), sub_f.reshape(-1, 3).astype(np.uint32))
+    atlas.generate()
+    vm_sub, f_sub, uv_sub = atlas[0]
+    source = np.concatenate([vmapping, sub_v[vm_sub]])
+    all_uv = np.concatenate([uvs, uv_sub]).astype(np.float64)
+    all_f = np.concatenate([faces_uv[~bad], f_sub.astype(np.int64) + len(uvs)])
+
+    # charts as concatenated per-chart arrays (the packer's layout)
+    chart, _, _ = _chart_density(vertices[source], all_f, all_uv)
+    order = np.argsort(chart, kind="stable")
+    faces_sorted = all_f[order]
+    _, chart_sorted = np.unique(chart[order], return_inverse=True)
+    n_charts = chart_sorted.max() + 1
+    face_offsets = np.concatenate([[0], np.cumsum(np.bincount(chart_sorted, minlength=n_charts))])
+    n = len(all_uv)
+    keys, local = np.unique(np.repeat(chart_sorted, 3) * n + faces_sorted.ravel(), return_inverse=True)
+    used = keys % n
+    uv_offsets = np.concatenate([[0], np.cumsum(np.bincount(keys // n, minlength=n_charts))])
+    local_faces = local.reshape(-1, 3) - uv_offsets[chart_sorted][:, None]
+    uvs_cat = all_uv[used].copy()
+    uvs_cat[:, 1] = 1.0 - uvs_cat[:, 1]  # back to the unwrapper's v-down convention
+    tri = vertices[source][faces_sorted]
+    a3 = 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+    tuv = all_uv[faces_sorted]
+    e1, e2 = tuv[:, 1] - tuv[:, 0], tuv[:, 2] - tuv[:, 0]
+    auv = 0.5 * np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0])
+    area3, area_uv = np.bincount(chart_sorted, a3, n_charts), np.bincount(chart_sorted, auv, n_charts)
+    # same texel-density target as ComfyUI's unwrapper (~0.62 pack fill)
+    texels_per_unit = float(np.sqrt(float(resolution) ** 2 * 0.62 / max(area3.sum(), 1e-30)))
+    px, py, sw, th, sc, chh, atlas_w, atlas_h = uv_pack.pack_bitmap_concat(
+        uvs_cat, uv_offsets, local_faces, face_offsets, area3, area_uv,
+        texels_per_unit=texels_per_unit, padding_texels=padding)
+    packed = uv_pack.apply_placements_concat(uvs_cat, uv_offsets, px, py, sw, th, sc, chh, atlas_w, atlas_h)
+    packed[:, 1] = 1.0 - packed[:, 1]
+    log.info("UltraTex prep: %d collapsed UV chart(s) from the GPU unwrapper (%.3f-%.3fx the median texel density, "
+             "%.1f%% of the surface) re-flattened with xatlas and repacked in %.1fs", len(bad_charts),
+             rel[bad_charts].min(), rel[bad_charts].max(), 100 * share[bad_charts].sum(), time.time() - t)
+    return source[used], local_faces + uv_offsets[chart_sorted][:, None], packed
+
+
 def sanitize_normals(vertices: np.ndarray, faces: np.ndarray, normals: np.ndarray) -> np.ndarray:
     """Replace NaN / zero vertex normals (degenerate faces, unreferenced vertices, bad file normals).
 
@@ -126,6 +210,7 @@ def prepare_mesh(mesh_obj, uv_mode: str, atlas_size: int):
     if uv_mode == "comfy_gpu":
         try:
             vmapping, faces_uv, uvs = unwrap_comfy(vertices, faces, atlas_size)
+            vmapping, faces_uv, uvs = repair_uv_density(vertices, vmapping, faces_uv, uvs, atlas_size)
         except ImportError as exc:
             log.warning("UltraTex prep: ComfyUI's UV unwrapper is unavailable (%s), using xatlas", exc)
             uv_mode = "xatlas"

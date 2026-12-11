@@ -54,6 +54,7 @@ class BakeSettings:
     hole_fill: str = "mesh"  # "mesh" (harmonic over the surface) or "nearest" (4 nearest seen texels)
     max_gain: float = 0.15
     sampler: str = "bicubic"  # two_band detail-band lookup: "bicubic" or "bilinear"
+    mip_filter: bool = True  # two_band: prefilter each view to the texel footprint (no aliasing / moire when views are finer than texels)
     extra_view_bias: float = 0.6  # quality factor of second-pass views: they win a texel only when clearly better
     side_view_bias: float = 1.0  # same for the first pass' non-front views (< 1: the front view, aligned with the reference, wins near-ties)
 
@@ -191,6 +192,17 @@ class Baker:
         n = np.nan_to_num(tnrm[..., :3][self.cover].astype(np.float64))  # zero normal => weight 0
         self.texel_nrm = n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-8)
         self.texel_face = np.clip(np.rint(face[self.cover]).astype(np.int64), 0, len(prep.faces) - 1)
+        # world length of a texel's longest side (per face: largest singular value of the UV -> 3D Jacobian /
+        # texture size), for the mip filter; the longest side, so texels stretched by the unwrap do not alias
+        tri, tuv = prep.vertices[prep.faces].astype(np.float64), prep.uvs[prep.faces].astype(np.float64)
+        dp = np.stack([tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]], -1)  # (F, 3, 2)
+        duv = np.stack([tuv[:, 1] - tuv[:, 0], tuv[:, 2] - tuv[:, 0]], -1)  # (F, 2, 2)
+        ok = np.abs(np.linalg.det(duv)) > 1e-14
+        jac = np.zeros_like(dp)
+        jac[ok] = dp[ok] @ np.linalg.inv(duv[ok])
+        texel_len = np.linalg.svd(jac, compute_uv=False)[:, 0] / tex_size
+        cap = 16 * np.median(texel_len[ok]) if ok.any() else 1.0
+        self.texel_len = np.where(ok, np.minimum(texel_len, cap), cap)[self.texel_face]
         self._view_cache = {}
         self._surface = None
         self._texels_t = None
@@ -238,8 +250,9 @@ class Baker:
             self._view_cache[key] = (np.ascontiguousarray(dep[..., 0]), dep[..., 3] > 0)
         depth, cover = (torch.from_numpy(a).to(dev) for a in self._view_cache[key])
         if self._texels_t is None or self._texels_t[0] != dev:
-            self._texels_t = (dev, torch.from_numpy(self.texel_pos).float().to(dev), torch.from_numpy(self.texel_nrm).float().to(dev))
-        _, pos, nrm = self._texels_t
+            self._texels_t = (dev, torch.from_numpy(self.texel_pos).float().to(dev), torch.from_numpy(self.texel_nrm).float().to(dev),
+                              torch.from_numpy(self.texel_len).float().to(dev))
+        _, pos, nrm, texel_len = self._texels_t
         scale = size / 1024.0
         gy, gx = torch.gradient(torch.where(cover, depth, depth[cover].max() + 1.0))
         edges = ~cover | (torch.hypot(gx, gy) * scale > s.edge_jump) | ~valid
@@ -267,7 +280,7 @@ class Baker:
         ramp = (edge_dist.reshape(-1)[flat] / radius).clamp(0.0, 1.0)
         ok = visible & (cos > s.min_cos)
         quality = torch.where(ok, cos.clamp(0.0, 1.0) * ramp, torch.zeros_like(cos))
-        return u, v, quality
+        return u, v, quality, texel_len * f / d  # last: view pixels spanned by one texel
 
     def _sample_view(self, img: np.ndarray, mask: np.ndarray, rig, view: int, s: BakeSettings, data: bool, dev):
         """two_band: one view's observations -> (texel indices, quality, full sample, low-band sample), numpy."""
@@ -282,7 +295,7 @@ class Baker:
             near_edge = _t_max_filter((~valid).float(), int(round(rim_px))) > 0
             valid = valid & ~(near_edge & (im > 0.9).all(-1))
             del near_edge
-        u, v, q = self._view_geometry_t(view, size, valid, s, rig, dev)
+        u, v, q, footprint = self._view_geometry_t(view, size, valid, s, rig, dev)
         idx = torch.nonzero(q > 0).squeeze(1)
         if idx.numel() == 0:
             return None
@@ -295,10 +308,23 @@ class Baker:
         low = F.interpolate(x, size=(size // factor, size // factor), mode="area") if factor > 1 else x
         low = _t_gaussian(low, s.low_sigma_px * size / 1024.0 / factor)
         grid = torch.stack((u[idx] / size * 2 - 1, v[idx] / size * 2 - 1), -1).view(1, 1, -1, 2)
-        full = F.grid_sample(x, grid, mode=s.sampler, padding_mode="border", align_corners=False)[0, :, 0].T.clamp(0.0, 1.0)
+        full = F.grid_sample(x, grid, mode=s.sampler, padding_mode="border", align_corners=False)[0, :, 0].T
+        if s.mip_filter:
+            # trilinear-style mip lookup: a texel covering 2^lod view pixels reads the view averaged over that area
+            lod = torch.log2(footprint[idx].clamp_min(1.0)).clamp(max=6.0)
+            level, k = x, 0
+            while k < float(lod.max()) and min(level.shape[-2:]) > 16:
+                k += 1
+                level = F.avg_pool2d(level, 2, ceil_mode=True)
+                w = (1.0 - (lod - k).abs()).clamp_min(0.0)[:, None]
+                if k == 1:  # level 0 keeps weight 1 - lod for lod < 1
+                    full = full * (1.0 - lod.clamp(max=1.0))[:, None]
+                full = full + w * F.grid_sample(level, grid, mode="bilinear", padding_mode="border", align_corners=False)[0, :, 0].T
+            del level
+        full = full.clamp(0.0, 1.0)
         low = F.grid_sample(low, grid, mode="bilinear", padding_mode="border", align_corners=False)[0, :, 0].T
         out = (idx.cpu().numpy(), q[idx].cpu().numpy(), full.cpu().numpy(), low.cpu().numpy())
-        del x, low, full, grid, u, v, q, idx, valid
+        del x, low, full, grid, u, v, q, idx, valid, footprint
         return out
 
     @staticmethod
